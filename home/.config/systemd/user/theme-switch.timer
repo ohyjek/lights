@@ -1,0 +1,12 @@
+[Unit]
+Description=Schedule day/night GNOME appearance switching
+
+[Timer]
+# Run shortly after login, then every quarter hour. Persistent catches up a
+# missed tick after suspend/resume so the appearance is corrected on wake.
+OnStartupSec=30s
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

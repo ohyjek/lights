@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""
+theme-switch — match the GNOME desktop and Alacritty terminal to the sun.
+
+Run with no argument (the scheduled path), it computes today's sunrise and
+sunset for the configured location and selects light during the day, dark at
+night — unless switching is paused, in which case it leaves the desktop alone.
+
+Commands:
+  (none)   scheduled tick: apply the sun-driven mode, honoring any pause
+  light    force light now (one-shot; the next tick reverts unless paused)
+  dark     force dark now  (one-shot; the next tick reverts unless paused)
+  pause    hold the current appearance — stop automatic switching
+  resume   clear the hold and return to sun-based switching immediately
+  auto     synonym for resume
+  status   report pause state, today's sun times, and what auto would pick
+
+The sun position uses the standard NOAA sunrise equation
+(https://en.wikipedia.org/wiki/Sunrise_equation): pure arithmetic, no
+dependencies, accurate to well under a minute — far finer than the switch
+interval needs.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+# ── Location & tuning ──────────────────────────────────────────────────────
+LATITUDE = 37.7749          # degrees north
+LONGITUDE = -122.4194       # degrees east (negative = west) — San Francisco
+TIMEZONE = ZoneInfo("America/Los_Angeles")
+
+# Sun altitude (degrees) treated as the light/dark boundary. Positive values
+# fire while the sun is still above the horizon (earlier dark switch in the
+# evening, later light switch in the morning); negative values wait until it
+# has dropped below.
+#   +6.0   → golden hour — sky still bright but light is visibly fading
+#   -0.833 → true sunrise/sunset (upper limb on the horizon, refraction-corrected)
+#   -6.0   → civil dusk/dawn — sun 6° below horizon, sky is fully dark/light
+HORIZON_ANGLE = 6.0
+
+# GTK theme name per mode (Pop!_OS ships both of these in /usr/share/themes).
+THEMES = {"light": "Pop", "dark": "Pop-dark"}
+
+# Alacritty reads its colours from an imported file; the script copies the
+# active palette over it and Alacritty's live-reload repaints open windows.
+ALACRITTY_THEMES = Path.home() / ".config" / "alacritty" / "themes"
+ALACRITTY_PALETTE = {"light": "tokyonight-day.toml", "dark": "tokyonight-night.toml"}
+ALACRITTY_ACTIVE = ALACRITTY_THEMES / "active.toml"
+
+# Pause state. While this file exists the scheduled tick leaves the desktop
+# alone, so a manual choice (or just "freeze it here") survives until `resume`
+# clears the hold. Honours XDG_STATE_HOME, falling back to ~/.local/state.
+STATE_DIR = (Path(os.environ["XDG_STATE_HOME"]) if "XDG_STATE_HOME" in os.environ
+             else Path.home() / ".local" / "state") / "theme-switch"
+PAUSE_FILE = STATE_DIR / "paused"
+
+EARTH_TILT = 23.4397        # obliquity of the ecliptic, degrees
+
+
+def sun_events(moment: datetime) -> tuple[datetime, datetime]:
+    """Return (sunrise, sunset) for the local calendar date of `moment`."""
+    # Integer days since the J2000.0 epoch. Anchored at local noon so the
+    # value is stable regardless of what time of day this runs.
+    noon = moment.replace(hour=12, minute=0, second=0, microsecond=0)
+    julian_day = noon.timestamp() / 86400.0 + 2440587.5
+    n = round(julian_day - 2451545.0 + 0.0008)
+
+    # Mean solar time at this meridian. Longitude is east-positive, so a
+    # western location (negative longitude) pushes solar noon later in UTC.
+    mean_solar = n - LONGITUDE / 360.0
+
+    # Solar mean anomaly → equation of the centre → true ecliptic longitude.
+    mean_anomaly = (357.5291 + 0.98560028 * mean_solar) % 360.0
+    m = math.radians(mean_anomaly)
+    centre = (1.9148 * math.sin(m)
+              + 0.0200 * math.sin(2 * m)
+              + 0.0003 * math.sin(3 * m))
+    ecliptic_lon = (mean_anomaly + centre + 180.0 + 102.9372) % 360.0
+    ecliptic = math.radians(ecliptic_lon)
+
+    # Julian date of solar transit (local solar noon).
+    transit = (2451545.0 + mean_solar
+               + 0.0053 * math.sin(m)
+               - 0.0069 * math.sin(2 * ecliptic))
+
+    # Sun's declination, then the hour angle of the horizon crossing.
+    declination = math.asin(math.sin(ecliptic) * math.sin(math.radians(EARTH_TILT)))
+    lat = math.radians(LATITUDE)
+    cos_hour_angle = (
+        (math.sin(math.radians(HORIZON_ANGLE)) - math.sin(lat) * math.sin(declination))
+        / (math.cos(lat) * math.cos(declination))
+    )
+    # Clamp covers the polar edge cases (never reached at this latitude):
+    #   -1 → 180° → sun never sets (stays light); +1 → 0° → never rises (stays dark)
+    cos_hour_angle = max(-1.0, min(1.0, cos_hour_angle))
+    hour_angle = math.degrees(math.acos(cos_hour_angle))
+
+    swing = hour_angle / 360.0  # transit-to-horizon span, as a fraction of a day
+    return _to_local(transit - swing), _to_local(transit + swing)
+
+
+def _to_local(julian_day: float) -> datetime:
+    """Convert a Julian date to a timezone-aware local datetime."""
+    return datetime.fromtimestamp((julian_day - 2440587.5) * 86400.0, tz=TIMEZONE)
+
+
+def apply_gnome(mode: str) -> None:
+    """Set the GNOME colour scheme and GTK theme for `mode`."""
+    for key, value in (
+        ("color-scheme", "prefer-light" if mode == "light" else "prefer-dark"),
+        ("gtk-theme", THEMES[mode]),
+    ):
+        subprocess.run(
+            ["gsettings", "set", "org.gnome.desktop.interface", key, value],
+            check=True,
+        )
+
+
+def apply_alacritty(mode: str) -> None:
+    """Point Alacritty's imported theme file at the `mode` palette.
+
+    Alacritty watches its whole import chain under live_config_reload, so
+    rewriting active.toml repaints every open window. The write goes through
+    a temp file + atomic rename so the watcher never catches a partial file;
+    a symlink swap is avoided because Alacritty doesn't detect it reliably.
+    """
+    payload = (ALACRITTY_THEMES / ALACRITTY_PALETTE[mode]).read_text()
+    fd, tmp = tempfile.mkstemp(dir=ALACRITTY_THEMES, suffix=".toml")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(payload)
+        os.replace(tmp, ALACRITTY_ACTIVE)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def apply(mode: str) -> None:
+    """Switch every themed surface — GNOME desktop and Alacritty — to `mode`."""
+    apply_gnome(mode)
+    apply_alacritty(mode)
+
+
+def is_paused() -> bool:
+    """True when automatic switching is held by a prior `pause`."""
+    return PAUSE_FILE.exists()
+
+
+def set_paused(paused: bool) -> None:
+    """Engage or release the hold on automatic switching."""
+    if paused:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        PAUSE_FILE.write_text(f"{datetime.now(TIMEZONE):%Y-%m-%d %H:%M %Z}\n")
+    else:
+        PAUSE_FILE.unlink(missing_ok=True)
+
+
+def auto_mode(now: datetime) -> tuple[str, datetime, datetime]:
+    """Sun-driven mode for `now`, plus today's sunrise and sunset."""
+    sunrise, sunset = sun_events(now)
+    return ("light" if sunrise <= now < sunset else "dark"), sunrise, sunset
+
+
+COMMANDS = ("auto", "resume", "pause", "status", "light", "dark")
+
+
+def main() -> int:
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg and arg not in COMMANDS:
+        print(f"usage: {sys.argv[0]} [light|dark|pause|resume|auto|status]", file=sys.stderr)
+        return 2
+
+    now = datetime.now(TIMEZONE)
+    stamp = f"{now:%Y-%m-%d %H:%M %Z}"
+
+    if arg == "status":
+        mode, sunrise, sunset = auto_mode(now)
+        state = "paused" if is_paused() else "auto"
+        print(f"theme-switch: {stamp} · {state} · "
+              f"sunrise {sunrise:%H:%M} · sunset {sunset:%H:%M} · auto would pick {mode}")
+        return 0
+
+    if arg == "pause":
+        set_paused(True)
+        print(f"theme-switch: {stamp} · paused — automatic switching held until resume")
+        return 0
+
+    if arg in ("light", "dark"):
+        mode, detail = arg, "forced"
+    else:  # "" (scheduled tick), "auto", or "resume"
+        if arg in ("auto", "resume"):
+            set_paused(False)
+        elif is_paused():
+            print(f"theme-switch: {stamp} · paused — leaving desktop unchanged")
+            return 0
+        mode, sunrise, sunset = auto_mode(now)
+        detail = f"sunrise {sunrise:%H:%M} · sunset {sunset:%H:%M} · now {now:%H:%M}"
+
+    try:
+        apply(mode)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        print(f"theme-switch: failed to apply '{mode}': {exc}", file=sys.stderr)
+        return 1
+
+    print(f"theme-switch: {stamp} · {detail} · → {mode}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,3 @@
+#!/usr/bin/env zsh
+# Resume sun-driven light/dark switching — thin alias for `theme-switch auto`.
+exec "${0:A:h}/theme-switch" auto "$@"
